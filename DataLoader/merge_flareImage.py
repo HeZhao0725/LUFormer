@@ -1,6 +1,6 @@
 """
 Training Dataset Synthesizer
-modified by: zhaohewellbeing@outlook.com 2025-12-26
+modified by: zhaohewellbeing@outlook.com 2025-12-28
 """
 
 
@@ -11,18 +11,14 @@ import torchvision.transforms as transforms
 import torchvision.transforms.functional as TF
 from torch.distributions import Normal
 # skimage
-from skimage import morphology
 from skimage.measure import label
-from skimage.filters import rank
 from skimage.morphology import disk
-from skimage import color
 from skimage.measure import regionprops
 # others
 import numpy as np
 from PIL import Image
 import glob
 import random
-import cv2
 from scipy import ndimage
 
 
@@ -94,14 +90,19 @@ class TranslationTransform:
 
 
 ## Weaken the background
-def remove_background(image):
+def remove_background(image: torch.Tensor) -> torch.Tensor:
     """
-    the input of the image is PIL.Image form with [H,W,C]
-	"""
-    image = np.float32(np.array(image))
+    Weaken the black background of the image
+    Args:
+        image: torch.Tensor with shape [C, H, W], pixel range [0, 1]
+    Returns:
+        torch.Tensor with shape [C, H, W], pixel range [0, 1]
+    """
+    image = np.float32(np.array(image))  # [C, H, W]
     _EPS = 1e-7
-    rgb_max = np.max(image, (0, 1))
-    rgb_min = np.min(image, (0, 1))
+    # Calculate max and min across spatial dimensions (H, W) for each channel
+    rgb_max = np.max(image, axis=(1, 2), keepdims=True)  # [C, 1, 1]
+    rgb_min = np.min(image, axis=(1, 2), keepdims=True)  # [C, 1, 1]
     image = (image - rgb_min) * rgb_max / (rgb_max - rgb_min + _EPS)
     image = torch.from_numpy(image)
 
@@ -139,8 +140,6 @@ class Flare_Image_Loader(data.Dataset):
         self.transform_base=transform_base
         self.transform_flare=transform_flare
 
-        print("Base Image Loaded with examples:", len(self.data_list))
-        
     def load_scattering_flare(self, flare_name: str, flare_path: str):
         """
         load scattering flare images (only flare)
@@ -157,7 +156,7 @@ class Flare_Image_Loader(data.Dataset):
 
         len_flare_list=len(self.flare_dict[flare_name])
         if len_flare_list == 0:
-            print("ERROR: scattering flare images are not loaded properly")
+            print(f"ERROR: scattering flare images in {flare_name} are not loaded properly")
         else:
             print("Scattering Flare Image:", flare_name, " is loaded successfully with examples", str(len_flare_list))
         print("Now we have",len(self.flare_list),'scattering flare images')
@@ -172,7 +171,7 @@ class Flare_Image_Loader(data.Dataset):
             raise ValueError(f"Flare dataset '{flare_name}' not loaded. Please load it first using load_scattering_flare().")
         self.current_flare_name = flare_name
 
-    def load_reflective_flare(self,reflective_name,reflective_path):
+    def load_reflective_flare(self, reflective_name: str, reflective_path: str):
         self.reflective_flag=True
         reflective_list=[]
         [reflective_list.extend(glob.glob(reflective_path + '/*.' + e)) for e in self.ext]
@@ -183,10 +182,54 @@ class Flare_Image_Loader(data.Dataset):
 
         len_reflective_list=len(self.reflective_dict[reflective_name])
         if len_reflective_list == 0:
-            print("ERROR: reflective flare images are not loaded properly")
+            print(f"ERROR: reflective flare images in {reflective_name} are not loaded properly")
         else:
             print("Reflective Flare Image:", reflective_name, " is loaded successfully with examples", str(len_reflective_list))
         print("Now we have",len(self.reflective_list),'refelctive flare images')
+
+    ## Design dedicated transformations for flare image processing
+    # To maintain the consistency of transformations between flare images and light source images, a dedicated function for invoking transformations is designed separately, following the process described in both the original paper and source code of Flare7K.
+    def _process_for_flare(self, x: torch.Tensor,
+                        hflip: bool = False,
+                        vflip: bool = False,
+                        angle: float = 0.0,
+                        scale: float = 1.0,
+                        shear: list = [0, 0],
+                        translate: list = [0, 0],
+                        color_brightness_factor: float = 1.0,
+                        blur_sigma: float = 1.0,
+                        flare_DC_offset: float = 0.0) -> torch.Tensor:
+        """
+        transformations for flare/ flare lightsource image using pre-generated random parameters
+        Args:
+            x: Images converted to the gamma domain
+            hflip: Whether to apply horizontal flip (pre-generated)
+            vflip: Whether to apply vertical flip (pre-generated)
+            angle: Rotation angle (pre-generated)
+            scale: Scale factor (pre-generated)
+            shear: Shear parameters [x, y] (pre-generated)
+            translate: Translation parameters [x, y] (pre-generated)
+            color_brightness_factor: Brightness adjustment factor (pre-generated)
+            blur_sigma: Gaussian blur sigma value (pre-generated)
+            flare_DC_offset: DC offset value (pre-generated)
+        """
+        x = remove_background(x)
+        # Apply consistent geometric transformations using pre-generated parameters
+        if hflip:
+            x = TF.hflip(x)
+        if vflip:
+            x = TF.vflip(x)
+        x = TF.affine(x, angle=angle, scale=scale, shear=shear, translate=translate)
+        # Center crop to (512, 512) for size matching
+        x = TF.center_crop(x, (512, 512))
+        # Apply consistent color adjustment
+        x = TF.adjust_brightness(x, color_brightness_factor)
+        # Apply consistent blur
+        x = TF.gaussian_blur(x, kernel_size=21, sigma=[blur_sigma, blur_sigma])
+        # Apply consistent DC offset
+        x = x + flare_DC_offset
+        x = torch.clamp(x, min=0, max=1)
+        return x 
 
     def __len__(self):
         return len(self.data_list)
@@ -244,50 +287,80 @@ class Flare_Image_Loader(data.Dataset):
         flare_img = to_tensor(flare_img)
         flare_ls_img = to_tensor(flare_ls_img)
 
-        ## transform (data augmentation) for flare/flare-ls images
-        transform_flare = transforms.Compose([
-            transforms.RandomHorizontalFlip(),
-            transforms.RandomVerticalFlip(),
-            transforms.RandomAffine(degrees=(0, 360), scale=(0.8, 1.5), translate=(0, 0), shear=(-20, 20)),
-            TranslationTransform(light_pos), 
-            transforms.CenterCrop((512, 512)), # size match
-            ])
-        transform_flare_1 = transform_flare # for flare
-        transform_flare_2 = transform_flare # for lightsource (Keep consistent)
+        ## Generate random parameters 
+        if self.transform_flare is None:
+            # normal processing
+            hflip = random.random() < 0.5  # 50% probability for horizontal flip
+            vflip = random.random() < 0.5  # 50% probability for vertical flip
+            angle = random.uniform(0, 360)  
+            scale = random.uniform(0.8, 1.5)  
+            shear_x = random.uniform(-20, 20)  
+            shear_y = random.uniform(-20, 20)
+            translate = list(light_pos)  # Translation to light source position
+        else:
+            # If custom transform is provided, transform will be handled by self.transform_flare
+            # We still need to generate other random parameters for color, blur, and offset
+            hflip = False
+            vflip = False
+            angle = 0.0
+            scale = 1.0
+            shear_x = 0.0
+            shear_y = 0.0
+            translate = [0, 0]
+        
+        ## some other augmentation process
+        color_brightness_factor = random.uniform(0.8, 3.0)  # Random brightness factor
+        # random blur the flare image with the kernel size in U (0.1, 3)
+        blur_sigma = random.uniform(0.1, 3.0)  
+        # the offset in U (−0.02, 0.02) to control the brightness of the entire image.
+        flare_DC_offset = np.random.uniform(-0.02, 0.02)  
 
+        ## Official augmentation
         flare_img = adjust_gamma(flare_img) 
         if self.reflective_flag:
             reflective_img = to_tensor(reflective_img)
             reflective_img = adjust_gamma(reflective_img)
             flare_img = torch.clamp(flare_img + reflective_img, min=0, max=1)
-        # Weaken the black background
-        flare_img = remove_background(flare_img) 
-        # base transform
-        if self.transform_flare is not None: 
-            flare_img = self.transform_flare(flare_img)
-        else:
-            flare_img = transform_flare_1(flare_img)
-        color_jitter = transforms.ColorJitter(brightness=(0.8, 3), hue=0.0)
-        flare_img=color_jitter(flare_img)
-        # random blur the flare image with the kernel size in U (0.1, 3)
-        blur_transform=transforms.GaussianBlur(21,sigma=(0.1, 3.0))
-        flare_img=blur_transform(flare_img)
-        # the offset in U (−0.02, 0.02) to control the brightness of the entire image.
-        flare_DC_offset=np.random.uniform(-0.02, 0.02)
-        flare_img = flare_img + flare_DC_offset
-        flare_img=torch.clamp(flare_img, min=0, max=1)
-
-        # Same to light source
-        flare_ls_img = adjust_gamma(flare_ls_img)
-        flare_ls_img = remove_background(flare_ls_img)
         if self.transform_flare is not None:
-            flare_ls_img = self.transform_flare(flare_ls_img)
+            # Use custom transform 
+            flare_img = remove_background(flare_img)
+            flare_img = self.transform_flare(flare_img)
+            # Apply consistent color, blur, and offset
+            flare_img = TF.adjust_brightness(flare_img, color_brightness_factor)
+            flare_img = TF.gaussian_blur(flare_img, kernel_size=21, sigma=[blur_sigma, blur_sigma])
+            flare_img = flare_img + flare_DC_offset
+            flare_img = torch.clamp(flare_img, min=0, max=1)
         else:
-            flare_ls_img = transform_flare_2(flare_ls_img)
-        flare_ls_img = color_jitter(flare_ls_img)
-        flare_ls_img = blur_transform(flare_ls_img)
-        flare_ls_img = flare_ls_img + flare_DC_offset
-        flare_ls_img = torch.clamp(flare_ls_img, min=0, max=1)
+            flare_img = self._process_for_flare(flare_img, 
+                                              hflip=hflip, vflip=vflip, 
+                                              angle=angle, scale=scale, 
+                                              shear=[shear_x, shear_y], 
+                                              translate=translate,
+                                              color_brightness_factor=color_brightness_factor,
+                                              blur_sigma=blur_sigma,
+                                              flare_DC_offset=flare_DC_offset)
+
+        ## Same to light source
+        flare_ls_img = adjust_gamma(flare_ls_img)
+        # Apply the SAME transformations using the same pre-generated random parameters
+        if self.transform_flare is not None:
+            # Use custom transform 
+            flare_ls_img = remove_background(flare_ls_img)
+            flare_ls_img = self.transform_flare(flare_ls_img)
+            # Apply consistent color, blur, and offset
+            flare_ls_img = TF.adjust_brightness(flare_ls_img, color_brightness_factor)
+            flare_ls_img = TF.gaussian_blur(flare_ls_img, kernel_size=21, sigma=[blur_sigma, blur_sigma])
+            flare_ls_img = flare_ls_img + flare_DC_offset
+            flare_ls_img = torch.clamp(flare_ls_img, min=0, max=1)
+        else:
+            flare_ls_img = self._process_for_flare(flare_ls_img,
+                                                 hflip=hflip, vflip=vflip,
+                                                 angle=angle, scale=scale,
+                                                 shear=[shear_x, shear_y],
+                                                 translate=translate,
+                                                 color_brightness_factor=color_brightness_factor,
+                                                 blur_sigma=blur_sigma,
+                                                 flare_DC_offset=flare_DC_offset)
 
         ## Merge in gamma domain
         merge_img = flare_img + base_img  
@@ -328,6 +401,3 @@ class Flare_Image_Loader(data.Dataset):
             flare_mask = torch.where(merge_img > threshold_value, one, zero)
 
         return adjust_gamma_reverse(gt), adjust_gamma_reverse(flare_img), adjust_gamma_reverse(merge_img), flare_mask, gamma
-
-
-	
