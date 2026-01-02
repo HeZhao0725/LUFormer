@@ -1,15 +1,27 @@
 """
 Sorted Dilation Attention Block
-modified by: zhaohewellbeing@outlook.com 2025-12-28
+modified by: zhaohewellbeing@outlook.com 2026-01-02
 """
 
 
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
-from einops import rearrange, repeat
-from einops.layers.torch import Rearrange
+from timm.layers import DropPath
+from einops import rearrange
+
+
+try:
+    from ..FFN.LGFN import LGFN_blk
+    from ...utils.cauculate_utils import count_parameters
+except ImportError:
+    import sys
+    import os
+    cur_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(os.path.dirname(cur_dir))
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    from models.FFN.LGFN import LGFN_blk 
+    from utils.cauculate_utils import count_parameters
 
 
 # ---------------------- #
@@ -134,17 +146,17 @@ def window_reverse(windows: torch.Tensor, win_size: int=8, H: int=512, W: int=51
     return x
 
 
-#
-#
-#
+# ------------ #
+#     SDA      # 
+# ------------ #
 class SDA_blk(nn.Module):
     def __init__(self, dim: int=64, 
                  before_attn_dwconv: int=3,
-                 cab_reduction=8, cab_bias=True,
-                 win_size=8, ratio=1,
-                 num_heads=1,token_projection='conv',
-                 mlp_kernel=3, mlp_ratio=2.625,
-                 drop_path=0.1):
+                 cab_reduction: int=8, cab_bias: bool=True,
+                 win_size: int=8, ratio: float=1.,
+                 num_heads: int=1, token_projection: str='conv',
+                 mlp_kernel: int=3, mlp_ratio: float=2.625,
+                 drop_path: float=0.1):
         """
         IN-shpe: [b, c, h, w] -> OUT-shpe: [b, c, h, w]
         """
@@ -174,7 +186,7 @@ class SDA_blk(nn.Module):
         # norm 2
         self.norm2 = nn.LayerNorm(dim, eps=1e-6)
         # ffn s
-        self.ffn = DGFF_DW(dim=dim, kernel_size=mlp_kernel, 
+        self.ffn = LGFN_blk(dim=dim, kernel_size=mlp_kernel, 
                            ffn_expansion_factor=mlp_ratio,
                            bias=False)
 
@@ -240,3 +252,13 @@ class SDA_blk(nn.Module):
         # merge
         out2 = out2 + short2
         return out2
+
+
+if __name__ == '__main__':
+    x = torch.rand([1, 32, 128, 128])
+    blk = SDA_blk(dim=32)
+
+    x = blk(x)
+    print(x.shape)
+    para = count_parameters(blk, output_file=None)
+    print(para)
