@@ -1,17 +1,28 @@
 """
 Implementation details of the LUFormer model
-modified by: zhaohewellbeing@outlook.com 2025-12-26
+modified by: zhaohewellbeing@outlook.com 2026-01-04
 """
 
 
+from ast import Tuple
 import torch
 import torch.nn as nn
-import torch.nn.functional as F
-import torch.utils.checkpoint as checkpoint
-from torch import einsum
-import numpy as np
+from timm.layers import trunc_normal_
 from typing import List, Union
-from timm.models.layers import DropPath, to_2tuple, trunc_normal_
+
+try:
+    from .Attention.SDA import SDA_blk, CALayer
+    from .Attention.LCA import LCA_blk
+except ImportError:
+    import sys
+    import os
+    cur_dir = os.path.dirname(os.path.abspath(__file__))
+    parent_dir = os.path.dirname(cur_dir)
+    if parent_dir not in sys.path:
+        sys.path.insert(0, parent_dir)
+    
+    from models.Attention.SDA import SDA_blk, CALayer
+    from models.Attention.LCA import LCA_blk
 
 
 # ------------------ #
@@ -46,6 +57,30 @@ class RGB2YCbCr(nn.Module):
             return out_img
 
 
+# ----------------------------- #
+#    Luminance guided branch    #
+# ----------------------------- #
+class SkipPatchEmbed(nn.Module):
+    def __init__(self, in_c: int=3, dim: int=48, bias: bool=False):
+        """
+        IN[b, in_c, h, w]-->OUT:[b, dim, h/2, w/2]
+        Args:
+            in_c: channels of input feature
+            dim: channels of output feature
+        """
+        super().__init__()
+
+        self.proj = nn.Sequential(
+            nn.AvgPool2d( 2, stride=2, padding=0, ceil_mode=False, count_include_pad=True, divisor_override=None),
+            nn.Conv2d(in_c, dim, kernel_size=1, bias=bias),
+            nn.Conv2d(dim, dim, kernel_size=3, stride=1, padding=1, groups=dim, bias=bias)
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.proj(x)
+        return x
+
+
 # ----------------------- #
 #    Input/Output Proj    #
 # ----------------------- #
@@ -55,6 +90,9 @@ class InputProj(nn.Module):
                  norm_layer=None, 
                  act_layer=nn.LeakyReLU):
         super().__init__()
+        self.in_channel = in_channel
+        self.out_channel = out_channel
+
         self.proj = nn.Sequential(
             nn.Conv2d(in_channel, out_channel, kernel_size=3, stride=stride, padding=kernel_size // 2),
             act_layer()
@@ -63,15 +101,70 @@ class InputProj(nn.Module):
             self.norm = norm_layer(out_channel)
         else:
             self.norm = None
-        self.in_channel = in_channel
-        self.out_channel = out_channel
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         B, C, H, W = x.shape
         x = self.proj(x) 
         if self.norm is not None:
             x = self.norm(x)
         return x
+
+
+class OutputProj(nn.Module):
+    def __init__(self, in_channel: int=64, out_channel: int=3, 
+                 kernel_size: int=3, stride: int=1, 
+                 norm_layer=None, act_layer=None):
+        super().__init__()
+        self.in_channel = in_channel
+        self.out_channel = out_channel
+
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_channel, out_channel, kernel_size=3, stride=stride, padding=kernel_size // 2),
+        )
+        if act_layer is not None:
+            self.proj.add_module('activation_layer', act_layer)
+        if norm_layer is not None:
+            self.norm = norm_layer(out_channel)
+        else:
+            self.norm = None
+
+    def forward(self, x):
+        B, C, H, W = x.shape
+        x = self.proj(x)
+        if self.norm is not None:
+            x = self.norm(x)
+        return x
+
+
+# ---------------------- #
+#    Up/Down Sampling    #
+# ---------------------- #
+class Downsample(nn.Module):
+    def __init__(self, in_channel: int, out_channel: int):
+        super().__init__()
+        self.in_channel = in_channel
+        self.out_channel = out_channel
+        self.conv = nn.Sequential(
+            nn.Conv2d(in_channel, out_channel, kernel_size=4, stride=2, padding=1),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.conv(x)
+        return out
+
+
+class Upsample(nn.Module):
+    def __init__(self, in_channel: int, out_channel: int):
+        super().__init__()
+        self.in_channel = in_channel
+        self.out_channel = out_channel
+        self.deconv = nn.Sequential(
+            nn.ConvTranspose2d(in_channel, out_channel, kernel_size=2, stride=2),
+        )
+        
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.deconv(x)
+        return out
 
 
 # -------------------------------------------- #
@@ -103,30 +196,126 @@ class DDHA(nn.Module):
         super().__init__() 
         # in spatial domain
         self.att1 = nn.Sequential(*[ 
-            nn.Sequential(Overlap_WinAttention_blk(dim=dim,before_attn_dwconv=cpe_kernel,
-                                                   cab_reduction=cab_reduc, cab_bias=cab_bias,
-                                                   win_size=win_size, ratio=0.0,
-                                                   num_heads=num_heads,
-                                                   mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
-                                                   drop_path=drop_path[0] if isinstance(drop_path, list) else drop_path),
-                          Overlap_WinAttention_blk(dim=dim,before_attn_dwconv=cpe_kernel,
-                                                   cab_reduction=cab_reduc, cab_bias=cab_bias,
-                                                   win_size=win_size, ratio=ratio, # dilation ratio
-                                                   num_heads=num_heads,
-                                                   mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
-                                                   drop_path=drop_path[1] if isinstance(drop_path, list) else drop_path)
-                        ) 
-            for i in range(num_blocks)
+            nn.Sequential(
+                SDA_blk(dim=dim, before_attn_dwconv=cpe_kernel,
+                        cab_reduction=cab_reduc, cab_bias=cab_bias,
+                        win_size=win_size, ratio=0.0,
+                        num_heads=num_heads,
+                        mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
+                        drop_path=drop_path[0] if isinstance(drop_path, list) else drop_path),
+                SDA_blk(dim=dim, before_attn_dwconv=cpe_kernel,
+                        cab_reduction=cab_reduc, cab_bias=cab_bias,
+                        win_size=win_size, ratio=ratio, # dilation ratio
+                        num_heads=num_heads,
+                        mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
+                        drop_path=drop_path[1] if isinstance(drop_path, list) else drop_path)
+            ) for i in range(num_blocks)
         ])
         # in frequency domain
-        self.att2 = wtFormer_blk(dim=dim, before_attn_dwconv=cpe_kernel,
-                                 wt_type='haar', bias=True,
-                                 win_size=win_size, num_heads=num_heads, 
-                                 mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
-                                 drop_path=drop_path[1] if isinstance(drop_path, list)else drop_path)
+        self.att2 = LCA_blk(dim=dim, before_attn_dwconv=cpe_kernel,
+                            wt_type='haar', bias=True,
+                            win_size=win_size, num_heads=num_heads, 
+                            mlp_kernel=mlp_kernel, mlp_ratio=mlp_ratio,
+                            drop_path=drop_path[1] if isinstance(drop_path, list)else drop_path)
     
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.att2(self.att1(x))
+        return x
+
+
+# ----------------------------------------- #
+#     frequency enhancement module (FEM)    #
+# ----------------------------------------- #
+class Get_high(nn.Module):
+    """
+    IN-shape: [B, C, H, W] -> OUT-shape: [B, C, H, W] 
+    """
+    def __init__(self):
+        super().__init__()
+        self.avg_pool = nn.AvgPool2d(kernel_size=2, stride=2)
+        self.upsample = nn.Upsample(scale_factor=2, mode='bilinear', align_corners=False)
+
+    def forward(self, x: torch.Tensor) -> Tuple(torch.Tensor, torch.Tensor):
+        B, C, H, W = x.shape
+        identity = x
+        x = self.avg_pool(x) # low_frequency
+        low = self.upsample(x)
+        high = identity - low  # high_frequency
+        return high, low
+
+
+class mixblock(nn.Module):
+    def __init__(self, n_feats: int):
+        """
+        IN-shape: [B, C, H, W] -> OUT-shape: [B, C, H, W] 
+        n_feats: channel of input feature
+        """
+        super().__init__()
+        self.conv1 = nn.Sequential(
+            nn.Conv2d(n_feats,n_feats,3,1,1,bias=False),
+            nn.GELU())
+        self.conv2 = nn.Sequential(
+            nn.Conv2d(n_feats,n_feats,3,1,1,bias=False),
+            nn.GELU(),
+            nn.Conv2d(n_feats,n_feats,3,1,1,bias=False),
+            nn.GELU(),
+            nn.Conv2d(n_feats,n_feats,3,1,1,bias=False),
+            nn.GELU())
+        self.alpha = nn.Parameter(torch.ones(1))
+        self.beta = nn.Parameter(torch.ones(1))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.alpha * self.conv1(x) + self.beta * self.conv2(x)
+
+
+class High_Branch(nn.Module):
+    def __init__(self, n_feats: int=3, embed_dim: int=32,
+                 cab_reduction: int=4):
+        """
+        This module takes two tensors with the same shape [b, c, h, w]
+        representing the high-frequency component and low-frequency component respectively from Get_high().
+        Args:
+            n_feats: Channel of input feature (default 3)
+            cab_reduction: Channel reduction ratio in channel attention
+        """
+        super().__init__()
+        self.conv_in_1 = nn.Sequential(
+            nn.Conv2d(n_feats, embed_dim, 3, 1, 1, bias=False),
+            nn.GELU()
+        )
+        self.conv_in_2 = nn.Sequential(
+            nn.Conv2d(n_feats, embed_dim, 3, 1, 1, bias=False),
+            nn.GELU()
+        )
+        
+        # Feature extraction for high-frequency components
+        self.decoder_1 = mixblock(embed_dim)  
+        # Feature extraction for low-frequency components
+        self.decoder_2 = nn.Sequential(
+            mixblock(embed_dim), 
+            mixblock(embed_dim), 
+            mixblock(embed_dim)
+        )
+        # output proj
+        self.alise2 = nn.Conv2d(embed_dim * 2, embed_dim, 3, 1, 1, bias=False)  
+        self.att = CALayer(embed_dim, reduction=cab_reduction)
+        self.alise = nn.Conv2d(embed_dim, n_feats, 1, 1, 0, bias=False)  
+
+    def forward(self, x: torch.Tensor, y: torch.Tensor) -> torch.Tensor:
+        """
+        x presents high-frequency components
+        """
+        B, C, H, W = x.shape
+        # input proj
+        x = self.conv_in_1(x)
+        y = self.conv_in_2(y)
+        x1 = self.decoder_1(x)
+        x2 = self.decoder_2(y)
+
+        x  = torch.cat([x1, x2], dim=1)
+        x  = self.alise2(x)
+        x  = self.att(x) 
+        x  = self.alise(x)
         return x
 
 
@@ -147,13 +336,18 @@ class LUFormer(nn.Module):
         """
         Architecture of the LUFormer model.
         Args:
-            in_ch: Number of channels of the input image
-            out_chans: Number of channels of the output image
-            embed_dim: 
-            num_blocks:
-            num_heads: 
+            in_ch: Number of channels of the input image (default 3)
+            out_chans: Number of channels of the output image (default 3)
+            embed_dim: The feature channels are expanded to [embed_dim] after the first convolutional layer
+            num_blocks: Number of stacked SDA (non-overlapping + overlapping) in each DDHA layer
+            num_heads: Number of heads in multi-head attention for each DDHA layer
         """
         super().__init__()
+        self.embed_dim = embed_dim
+        self.num_blocks = num_blocks
+        self.num_heads = num_heads
+        self.win_size = win_size
+        self.ratio = ratio
 
         ## drop_path initialize
         encode_dprate = [x.item() for x in torch.linspace(0, drop_path, steps=len(num_blocks))]
@@ -163,7 +357,7 @@ class LUFormer(nn.Module):
         self.get_Y = RGB2YCbCr()
 
         ## Input Proj
-        self.inproj = InputProj(in_channel=self.in_ch, out_channel=embed_dim, 
+        self.inproj = InputProj(in_channel=(in_ch + 1), out_channel=embed_dim, 
                                 kernel_size=3, stride=1, act_layer=nn.GELU)
         
         ## Encoder 
@@ -207,14 +401,14 @@ class LUFormer(nn.Module):
                               drop_path=encode_dprate[6:8])
         
         # Pooling_Branch
-        self.in_Poo0 = SkipPatchEmbed(4,4)
-        self.in_Poo1 = SkipPatchEmbed(4,4)
-        self.in_Poo2 = SkipPatchEmbed(4,4)
+        self.in_Poo0 = SkipPatchEmbed(4, 4)
+        self.in_Poo1 = SkipPatchEmbed(4, 4)
+        self.in_Poo2 = SkipPatchEmbed(4, 4)
 
         # 1x1conv reshape_channel
-        self.re_ch_con_1 = nn.Conv2d((2*embed_dim+4),(2*embed_dim),kernel_size=1,bias=False)
-        self.re_ch_con_2 = nn.Conv2d((4*embed_dim+4),(4*embed_dim),kernel_size=1,bias=False)
-        self.re_ch_con_3 = nn.Conv2d((8*embed_dim+4),(8*embed_dim),kernel_size=1,bias=False)
+        self.re_ch_con_1 = nn.Conv2d((2 * embed_dim + 4), (2 * embed_dim), kernel_size=1, bias=False)
+        self.re_ch_con_2 = nn.Conv2d((4 * embed_dim + 4), (4 * embed_dim), kernel_size=1, bias=False)
+        self.re_ch_con_3 = nn.Conv2d((8 * embed_dim + 4), (8 * embed_dim), kernel_size=1, bias=False)
 
         # Decoder
         self.decoder0 = DDHA(dim=(8*embed_dim),
@@ -257,13 +451,13 @@ class LUFormer(nn.Module):
                               drop_path=decode_dprate[6:8])
 
         # 1x1conv reshape_channel
-        self.re_ch_de_0 = nn.Conv2d((8*embed_dim),(4*embed_dim),kernel_size=1,bias=False)
-        self.re_ch_de_1 = nn.Conv2d((4*embed_dim),(2*embed_dim),kernel_size=1,bias=False)
-        self.re_ch_de_2 = nn.Conv2d((2*embed_dim),(embed_dim),kernel_size=1,bias=False)
+        self.re_ch_de_0 = nn.Conv2d((8 * embed_dim), (4 * embed_dim), kernel_size=1, bias=False)
+        self.re_ch_de_1 = nn.Conv2d((4 * embed_dim), (2 * embed_dim), kernel_size=1, bias=False)
+        self.re_ch_de_2 = nn.Conv2d((2 * embed_dim), (embed_dim), kernel_size=1, bias=False)
 
         # high/low F
         self.get_high = Get_high()
-        self.high     = High_Branch(n_feats=embed_dim,embed_dim=embed_dim,cab_reduction=4)
+        self.high = High_Branch(n_feats=embed_dim, embed_dim=embed_dim, cab_reduction=4)
 
         # output
         self.outproj = OutputProj(in_channel=embed_dim, out_channel=out_chans, 
@@ -273,63 +467,67 @@ class LUFormer(nn.Module):
     def _init_weights(self, m):
         if isinstance(m, nn.Linear):
             trunc_normal_(m.weight, std=.02)
-            if isinstance(m, nn.Linear) and m.bias is not None:
+            if m.bias is not None:
                 nn.init.constant_(m.bias, 0)
         elif isinstance(m, nn.LayerNorm):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)   
 
-    def forward(self,x):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
         identity = x 
 
         y = self.get_Y(x)                           # [b,1,h,w]
-        x = torch.concat([x,y],dim=1)               # [b,4,h,w]
+        x = torch.concat([x, y], dim=1)             # [b,4,h,w]
 
         encoder0_in = self.inproj(x)                # [b,32,h,w]
-        encoder0_in = self.encoder0(encoder0_in)    #! [b,32,h,w]
+        encoder0_in = self.encoder0(encoder0_in)    # [b,32,h,w]
         encoder0_ou = self.downsample0(encoder0_in) # [b,64,h/2,w/2]
         pool0       = self.in_Poo0(x)               # [b,4, h/2,w/2]
 
-        encoder1_in = self.re_ch_con_1(torch.cat([encoder0_ou,pool0],dim=1))
+        encoder1_in = self.re_ch_con_1(torch.cat([encoder0_ou,pool0], dim=1))
                                                     # [b,64,h/2,w/2]
-        encoder1_in = self.encoder1(encoder1_in)    #! [b,64,h/2,w/2]
+        encoder1_in = self.encoder1(encoder1_in)    # [b,64,h/2,w/2]
         encoder1_ou = self.downsample1(encoder1_in) # [b,128,h/4,w/4]
         pool1       = self.in_Poo1(pool0)           # [b,4,h/4,w/4]
 
-        encoder2_in = self.re_ch_con_2(torch.cat([encoder1_ou,pool1],dim=1))
+        encoder2_in = self.re_ch_con_2(torch.cat([encoder1_ou,pool1], dim=1))
                                                     # [b,128,h/4,w/4]
-        encoder2_in = self.encoder2(encoder2_in)    #! [b,128,h/4,w/4]
+        encoder2_in = self.encoder2(encoder2_in)    # [b,128,h/4,w/4]
         encoder2_ou = self.downsample2(encoder2_in) # [b,256,h/8,w/8]
         pool2       = self.in_Poo2(pool1)           # [b,4,h/8,w/8]
 
-        encoder3_in = self.re_ch_con_3(torch.cat([encoder2_ou,pool2],dim=1))
+        encoder3_in = self.re_ch_con_3(torch.cat([encoder2_ou,pool2], dim=1))
                                                     # [b,256,h/8,w/8]
         decoder0_in = self.encoder3(encoder3_in)    # [b,256,h/8,w/8]
         #---------------------------------------
         decoder0_in = self.decoder0(decoder0_in)    # [b,256,h/8,w/8]
 
         decoder1_in = self.upsample0(decoder0_in)   # [b,128,h/4,w/4] 
-        decoder1_in = torch.cat([decoder1_in,encoder2_in],dim=1)
+        decoder1_in = torch.cat([decoder1_in,encoder2_in], dim=1)
         decoder1_in = self.re_ch_de_0(decoder1_in)  # [b,128,h/4,w/4]
         decoder1_in = self.decoder1(decoder1_in)    # [b,128,h/4,w/4]
 
         decoder2_in = self.upsample1(decoder1_in)   # [b,64,h/2,w/2]
-        decoder2_in = torch.cat([decoder2_in,encoder1_in],dim=1)
+        decoder2_in = torch.cat([decoder2_in,encoder1_in], dim=1)
         decoder2_in = self.re_ch_de_1(decoder2_in)  # [b,64,h/2,w/2]
         decoder2_in = self.decoder2(decoder2_in)    # [b,64,h/2,w/2]
 
-        #todo 这里与原版的代码有一点出入 原本没有reshapechannel 并且 多一层refinment layer
+
         decoder3_in = self.upsample2(decoder2_in)   # [b,32,h,w]
-        decoder3_in = torch.cat([decoder3_in,encoder0_in],dim=1)
+        decoder3_in = torch.cat([decoder3_in, encoder0_in], dim=1)
         decoder3_in = self.re_ch_de_2(decoder3_in)  # [b,32,h,w]
         decoder3_in = self.decoder3(decoder3_in)    # [b,32,h,w]
         #---------------------------------------
         # get high Frequency
-        x_high, x_low = self.get_high(decoder3_in) #![b,32,h,w]
-        out = self.high(x_high,x_low)              #![b,32,h,w]
+        x_high, x_low = self.get_high(decoder3_in)  # [b,32,h,w]
+        out = self.high(x_high, x_low)               # [b,32,h,w]
 
-        #todo refinment part (attention)
         out = self.outproj(out) + identity
         return out 
 
 
+if __name__ == '__main__':
+    x = torch.rand([1, 3, 128, 128])
+    net = LUFormer()
+    x = net(x)
+    print(x.shape)
